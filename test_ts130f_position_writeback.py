@@ -140,6 +140,78 @@ class TestPositionWriteback(unittest.IsolatedAsyncioTestCase):
             {self.quirk.POSITION: 75}, update_cache=False
         )
 
+    async def test_concurrent_and_immediately_repeated_targets_share_one_send(self):
+        command = self.quirk.POSITION_COMMAND
+        response = (command, foundation.Status.SUCCESS)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def transmit(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return response
+
+        with patch.object(
+            self.quirk.TuyaCoveringCluster, "command", new=AsyncMock(side_effect=transmit)
+        ) as send:
+            first = asyncio.create_task(self.cluster.command(command, 80))
+            await asyncio.wait_for(started.wait(), timeout=1)
+            second = asyncio.create_task(self.cluster.command(command, 80))
+            await asyncio.sleep(0)
+            release.set()
+            self.assertEqual(await asyncio.gather(first, second), [response, response])
+            self.assertEqual(await self.cluster.command(command, 80), response)
+            send.assert_awaited_once_with(command, 80)
+
+    async def test_different_targets_stop_and_endpoints_are_sent(self):
+        command = self.quirk.POSITION_COMMAND
+        stop = self.quirk.TuyaCoveringCluster.ServerCommandDefs.stop.id
+        response = (command, foundation.Status.SUCCESS)
+        with patch.object(
+            self.quirk.TuyaCoveringCluster, "command", new=AsyncMock(return_value=response)
+        ) as send:
+            await self.cluster.command(command, 80)
+            await self.cluster.command(command, 50)
+            await self.cluster.command(stop)
+            await self.cluster.command(command, 50)
+            await self.cluster.command(command, 0)
+            await self.cluster.command(command, 0)
+            self.assertEqual(
+                [call.args for call in send.await_args_list],
+                [
+                    (command, 80),
+                    (command, 50),
+                    (stop,),
+                    (command, 50),
+                    (command, 0),
+                    (command, 0),
+                ],
+            )
+
+    async def test_target_after_duplicate_window_is_sent(self):
+        command = self.quirk.POSITION_COMMAND
+        response = (command, foundation.Status.SUCCESS)
+        with patch.object(
+            self.quirk.TuyaCoveringCluster, "command", new=AsyncMock(return_value=response)
+        ) as send:
+            await self.cluster.command(command, 80)
+            with patch.object(self.quirk, "DUPLICATE_POSITION_SECONDS", 0):
+                await self.cluster.command(command, 80)
+            self.assertEqual(send.await_count, 2)
+
+    async def test_failed_target_can_be_retried(self):
+        command = self.quirk.POSITION_COMMAND
+        failure = (command, foundation.Status.FAILURE)
+        success = (command, foundation.Status.SUCCESS)
+        with patch.object(
+            self.quirk.TuyaCoveringCluster,
+            "command",
+            new=AsyncMock(side_effect=[failure, success]),
+        ) as send:
+            self.assertEqual(await self.cluster.command(command, 80), failure)
+            self.assertEqual(await self.cluster.command(command, 80), success)
+            self.assertEqual(send.await_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

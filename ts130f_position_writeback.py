@@ -1,4 +1,4 @@
-"""Keep the reported lift position on opt-in Tuya TS130F cover modules."""
+"""Handle lift reports and duplicate position commands on opt-in Tuya TS130F modules."""
 
 import asyncio
 import logging
@@ -26,11 +26,18 @@ DEVICE_IEEE_ADDRESSES: tuple[str, ...] = ()
 POSITION = TuyaCoveringCluster.AttributeDefs.current_position_lift_percentage.id
 MOTOR_STATE = TuyaCoveringCluster.AttributeDefs.tuya_moving_state.id
 CALIBRATION_TIME = TuyaCoveringCluster.AttributeDefs.calibration_time.id
+POSITION_COMMAND = TuyaCoveringCluster.ServerCommandDefs.go_to_lift_percentage.id
+MOTOR_COMMANDS = (
+    TuyaCoveringCluster.ServerCommandDefs.up_open.id,
+    TuyaCoveringCluster.ServerCommandDefs.down_close.id,
+    TuyaCoveringCluster.ServerCommandDefs.stop.id,
+)
 OPENING = 0
 STOPPED = 1
 CLOSING = 2
 STOP_SETTLE_SECONDS = 1.0
 DEFAULT_FINAL_STEP = 7
+DUPLICATE_POSITION_SECONDS = 1.0
 
 
 class TS130FPositionCluster(TuyaCoveringCluster):
@@ -41,6 +48,38 @@ class TS130FPositionCluster(TuyaCoveringCluster):
         self._direction = None
         self._reported_position = None
         self._settle_timer = None
+        self._recent_position_command = None
+
+    async def command(self, command_id, *args, **kwargs):
+        """Send a rapidly repeated intermediate target once."""
+        if (
+            command_id != POSITION_COMMAND
+            or not kwargs.get("expect_reply", True)
+            or not 0 < args[0] < 100
+        ):
+            if command_id in MOTOR_COMMANDS or command_id == POSITION_COMMAND:
+                self._recent_position_command = None
+            return await super().command(command_id, *args, **kwargs)
+
+        target = args[0]
+        now = asyncio.get_running_loop().time()
+        previous = self._recent_position_command
+        if previous is not None:
+            previous_target, sent_at, previous_task = previous
+            if target == previous_target and now - sent_at < DUPLICATE_POSITION_SECONDS:
+                return await asyncio.shield(previous_task)
+
+        task = asyncio.create_task(super().command(command_id, *args, **kwargs))
+        request = (target, now, task)
+        self._recent_position_command = request
+        success = False
+        try:
+            response = await task
+            success = response[1] == foundation.Status.SUCCESS
+            return response
+        finally:
+            if not success and self._recent_position_command is request:
+                self._recent_position_command = None
 
     def handle_cluster_general_request(self, hdr, args, *, dst_addressing=None):
         """Track unsolicited reports independently of attribute reads."""
